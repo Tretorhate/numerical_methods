@@ -1,0 +1,7 @@
+.venv/
+.vscode/
+images/
+lectures/
+cpp_assg2/
+*.png
+*.pdf
