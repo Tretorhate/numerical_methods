@@ -7,12 +7,6 @@ class GraphicalLPSolver:
     """Solver for 2-variable LP problems using graphical method"""
     
     def __init__(self, objective, constraints, bounds, obj_type='max'):
-        """
-        objective: [c1, c2] coefficients
-        constraints: list of [a, b, sign, rhs] where sign is '<=', '>=', or '='
-        bounds: [(x1_min, x1_max), (x2_min, x2_max)]
-        obj_type: 'max' or 'min'
-        """
         self.c = np.array(objective)
         self.constraints = constraints
         self.bounds = bounds
@@ -40,33 +34,27 @@ class GraphicalLPSolver:
         vertices = []
         n = len(self.constraints)
         
-        # Add boundary intersections
         for i in range(n):
             for j in range(i+1, n):
                 vertex = self._intersection(self.constraints[i], self.constraints[j])
                 if vertex and self._is_feasible(vertex):
                     vertices.append(vertex)
         
-        # Add axis intersections
         for constraint in self.constraints:
-            # x1-axis
             if constraint[1] != 0:
                 x1 = constraint[3] / constraint[0] if constraint[0] != 0 else 0
                 vertex = (x1, 0)
                 if self._is_feasible(vertex):
                     vertices.append(vertex)
-            # x2-axis
             if constraint[0] != 0:
                 x2 = constraint[3] / constraint[1] if constraint[1] != 0 else 0
                 vertex = (0, x2)
                 if self._is_feasible(vertex):
                     vertices.append(vertex)
         
-        # Add origin if feasible
         if self._is_feasible((0, 0)):
             vertices.append((0, 0))
         
-        # Remove duplicates
         vertices = list(set([(round(v[0], 6), round(v[1], 6)) for v in vertices]))
         return vertices
     
@@ -115,13 +103,11 @@ class GraphicalLPSolver:
         if not vertices:
             return None, None, "No feasible solution"
         
-        # Evaluate objective at each vertex
         results = []
         for v in vertices:
             obj_value = self.c[0] * v[0] + self.c[1] * v[1]
             results.append((v, obj_value))
         
-        # Find optimal
         if self.obj_type == 'max':
             optimal = max(results, key=lambda x: x[1])
         else:
@@ -177,97 +163,179 @@ class GraphicalLPSolver:
 
 
 class SimplexSolver:
-    """Simplex method solver for LP problems"""
+    """Simplex method solver with Two-Phase approach for LP problems"""
     
     def __init__(self, c, A, b, maximize=True):
-        """
-        max c^T x
-        subject to Ax <= b, x >= 0
-        """
         self.c_orig = np.array(c)
         self.A_orig = np.array(A)
         self.b = np.array(b)
         self.maximize = maximize
         self.m, self.n = self.A_orig.shape
         
-    def solve(self, verbose=True):
-        """Solve using simplex method"""
-        # Convert to standard form
+    def solve(self, verbose=False):
+        """Solve using simplex method with Two-Phase approach if needed"""
+        c, A, b_work = self._prepare_standard_form()
+        needs_phase_one = np.any(b_work < -1e-10)
+        
+        if needs_phase_one:
+            basis = self._run_two_phase_simplex(A, b_work, c, verbose)
+            if basis is None:
+                return None, None, "Infeasible"
+        else:
+            if verbose:
+                print("="*60)
+                print("SIMPLEX METHOD")
+                print("="*60)
+            basis = list(range(self.n, self.n + self.m))
+        
+        basis, status = self._simplex_iteration(A, b_work, c, basis, verbose, 
+                                                "Phase II" if needs_phase_one else "Simplex")
+        
+        if status == "Unbounded":
+            return None, None, "Unbounded"
+        
+        return self._extract_solution(A, basis, b_work, verbose)
+    
+    def _prepare_standard_form(self):
+        """Convert to standard form: add slack variables, negate objective if needed"""
         c = -self.c_orig if self.maximize else self.c_orig
         A = np.hstack([self.A_orig, np.eye(self.m)])
-        c = np.hstack([c, np.zeros(self.m)])
-        
-        # Initial basic feasible solution
-        basis = list(range(self.n, self.n + self.m))
-        
-        iteration = 0
+        c_extended = np.hstack([c, np.zeros(self.m)])
+        b_work = self.b.copy()
+        return c_extended, A, b_work
+    
+    def _run_two_phase_simplex(self, A, b_work, c, verbose):
+        """Run Phase I to find initial BFS when there are negative RHS values"""
         if verbose:
-            print("="*80)
-            print("SIMPLEX METHOD")
-            print("="*80)
-            self._print_tableau(A, self.b, c, basis, iteration)
+            print("="*60)
+            print("TWO-PHASE SIMPLEX")
+            print("="*60)
         
-        while True:
-            # Check optimality
-            B = A[:, basis]
-            y = np.linalg.solve(B.T, c[basis])
-            reduced_costs = c - A.T @ y
-            reduced_costs[basis] = 0.0
-            
-            if np.all(reduced_costs >= -1e-10):
-                break
-            
-            # Select entering variable (most negative reduced cost)
-            non_basis_indices = [j for j in range(A.shape[1]) if j not in basis and reduced_costs[j] < -1e-10]
-            if not non_basis_indices:
-                break
-            entering = min(non_basis_indices, key=lambda j: reduced_costs[j])
-            
-            # Minimum ratio test for leaving variable
-            direction = np.linalg.solve(B, A[:, entering])
-            ratios = []
-            x_basis = np.linalg.solve(B, self.b)
-            for i in range(self.m):
-                if direction[i] > 1e-10:
-                    ratios.append((x_basis[i] / direction[i], i))
-            
-            if not ratios:
-                return None, None, "Unbounded"
-            
-            _, leaving_idx = min(ratios)
-            leaving = basis[leaving_idx]
-            
-            # Update basis
-            basis[leaving_idx] = entering
-            iteration += 1
-            
-            if verbose:
-                print(f"\nEntering: x{entering+1}, Leaving: x{leaving+1}")
-                self._print_tableau(A, self.b, c, basis, iteration)
+        self._fix_negative_rhs(A, b_work)
+        A_phase1, c_phase1, basis = self._setup_phase_one(A)
+        basis, status = self._simplex_iteration(A_phase1, b_work, c_phase1, basis, 
+                                                verbose, "Phase I")
         
-        # Extract solution
-        x = np.zeros(self.n + self.m)
-        x_basis = np.linalg.solve(A[:, basis], self.b)
+        if status == "Unbounded":
+            return None
+        
+        if not self._check_phase_one_feasibility(A_phase1, basis, b_work, verbose):
+            return None
+        
+        basis = self._prepare_phase_two_basis(basis, A.shape[1])
+        
+        if verbose:
+            print("\nPhase II starting...")
+        
+        return basis
+    
+    def _fix_negative_rhs(self, A, b_work):
+        """Multiply rows with negative RHS by -1 to make RHS positive"""
+        for i in range(self.m):
+            if b_work[i] < -1e-10:
+                A[i, :] = -A[i, :]
+                b_work[i] = -b_work[i]
+    
+    def _setup_phase_one(self, A):
+        """Setup Phase I problem: add artificial variables"""
+        A_phase1 = np.hstack([A, np.eye(self.m)])
+        c_phase1 = np.hstack([np.zeros(A.shape[1]), np.ones(self.m)])
+        basis = list(range(A.shape[1], A.shape[1] + self.m))
+        return A_phase1, c_phase1, basis
+    
+    def _check_phase_one_feasibility(self, A_phase1, basis, b_work, verbose):
+        """Check if Phase I found a feasible solution (artificial vars = 0)"""
+        x_phase1 = self._compute_full_solution(A_phase1, basis, b_work)
+        artificial_sum = np.sum(x_phase1[A_phase1.shape[1] - self.m:])
+        
+        if artificial_sum > 1e-6:
+            return False
+        return True
+    
+    def _prepare_phase_two_basis(self, basis, n_vars_without_artificial):
+        """Remove artificial variables from basis and fill with slack variables"""
+        basis = [b for b in basis if b < n_vars_without_artificial]
+        while len(basis) < self.m:
+            for i in range(self.n, n_vars_without_artificial):
+                if i not in basis:
+                    basis.append(i)
+                    break
+        return basis
+    
+    def _compute_full_solution(self, A, basis, b):
+        """Compute full solution vector from basis"""
+        x = np.zeros(A.shape[1])
+        B = A[:, basis]
+        x_basis = np.linalg.solve(B, b)
         for i, var in enumerate(basis):
             x[var] = x_basis[i]
-        
+        return x
+    
+    def _extract_solution(self, A, basis, b_work, verbose):
+        """Extract final solution and objective value"""
+        x = self._compute_full_solution(A, basis, b_work)
         x_opt = x[:self.n]
         z_opt = self.c_orig @ x_opt
-        
-        if verbose:
-            print("\n" + "="*80)
-            print("OPTIMAL SOLUTION FOUND")
-            print("="*80)
-            print(f"Optimal x*: {x_opt}")
-            print(f"Optimal Z*: {z_opt:.4f}")
-            print("="*80)
-        
         return x_opt, z_opt, "Optimal"
     
-    def _print_tableau(self, A, b, c, basis, iteration):
-        """Print simplex tableau"""
-        print(f"\n--- Iteration {iteration} ---")
-        print(f"Basis: {['x' + str(i+1) for i in basis]}")
+    def _simplex_iteration(self, A, b, c, basis, verbose, phase_name):
+        """Run simplex iterations until optimal or unbounded"""
+        iteration = 0
+        
+        while True:
+            reduced_costs = self._compute_reduced_costs(A, c, basis)
+            
+            if self._is_optimal(reduced_costs):
+                return basis, "Optimal"
+            
+            entering = self._select_entering_variable(reduced_costs, basis, A.shape[1])
+            if entering is None:
+                return basis, "Optimal"
+            
+            B = A[:, basis]
+            direction = np.linalg.solve(B, A[:, entering])
+            x_basis = np.linalg.solve(B, b)
+            
+            leaving_idx, ratios = self._minimum_ratio_test(x_basis, direction)
+            if leaving_idx is None:
+                return basis, "Unbounded"
+            
+            leaving = basis[leaving_idx]
+            basis[leaving_idx] = entering
+            iteration += 1
+    
+    def _compute_reduced_costs(self, A, c, basis):
+        """Compute reduced costs: c_bar = c - A^T y where B^T y = c_B"""
+        B = A[:, basis]
+        y = np.linalg.solve(B.T, c[basis])
+        reduced_costs = c - A.T @ y
+        reduced_costs[basis] = 0.0
+        return reduced_costs
+    
+    def _is_optimal(self, reduced_costs, tol=1e-10):
+        """Check if current solution is optimal (all reduced costs >= 0)"""
+        return np.all(reduced_costs >= -tol)
+    
+    def _select_entering_variable(self, reduced_costs, basis, n_vars):
+        """Select entering variable with most negative reduced cost"""
+        non_basis_indices = [j for j in range(n_vars) 
+                            if j not in basis and reduced_costs[j] < -1e-10]
+        if not non_basis_indices:
+            return None
+        return min(non_basis_indices, key=lambda j: reduced_costs[j])
+    
+    def _minimum_ratio_test(self, x_basis, direction):
+        """Perform minimum ratio test to select leaving variable"""
+        ratios = []
+        for i in range(len(x_basis)):
+            if direction[i] > 1e-10:
+                ratios.append((x_basis[i] / direction[i], i))
+        
+        if not ratios:
+            return None, ratios
+        
+        _, leaving_idx = min(ratios)
+        return leaving_idx, ratios
         
     @staticmethod
     def from_json(filename):
@@ -277,10 +345,6 @@ class SimplexSolver:
         return SimplexSolver(data['c'], data['A'], data['b'], 
                             maximize=data.get('maximize', True))
 
-
-# ============================================================================
-# SCENARIO SOLUTIONS
-# ============================================================================
 
 def solve_scenario_1():
     """Scenario 1: Server maintenance tasks"""
@@ -452,68 +516,171 @@ def solve_scenario_6():
         print("Note: x1>=4000 and x2>=2*x1 means x2>=8000, but x1+x2<=5000 is impossible.")
 
 
+def solve_scenario_1_s():
+    """Scenario 1: Simplex method"""
+    print("\n" + "="*60)
+    print("SCENARIO 1 (Simplex)")
+    print("="*60)
+    
+    c = [40, 30]
+    A = [[3, 2], [2, 1], [0, -1]]
+    b = [120, 70, -10]
+    
+    solver = SimplexSolver(c, A, b, maximize=True)
+    x_opt, z_opt, status = solver.solve()
+    
+    if status == "Optimal":
+        print(f"Optimal: A={x_opt[0]:.2f}, B={x_opt[1]:.2f}, Z={z_opt:.2f}")
+    else:
+        print(f"Status: {status}")
+
+
+def solve_scenario_2_s():
+    """Scenario 2: Simplex method"""
+    print("\n" + "="*60)
+    print("SCENARIO 2 (Simplex)")
+    print("="*60)
+    
+    c = [4, 6]
+    A = [[3, 6], [0, 1]]
+    b = [36, 8]
+    
+    solver = SimplexSolver(c, A, b, maximize=True)
+    x_opt, z_opt, status = solver.solve()
+    
+    if status == "Optimal":
+        print(f"Optimal: x1={x_opt[0]:.2f}, x2={x_opt[1]:.2f}, Z={z_opt:.2f}")
+    else:
+        print(f"Status: {status}")
+
+
+def solve_scenario_3_s():
+    """Scenario 3: Simplex method"""
+    print("\n" + "="*60)
+    print("SCENARIO 3 (Simplex)")
+    print("="*60)
+    
+    c = [5, 4]
+    A = [[-1, 1], [-1, -1]]
+    b = [-2, -6]
+    
+    solver = SimplexSolver(c, A, b, maximize=True)
+    x_opt, z_opt, status = solver.solve()
+    
+    if status == "Optimal":
+        print(f"Optimal: x1={x_opt[0]:.2f}, x2={x_opt[1]:.2f}, Z={z_opt:.2f}")
+    else:
+        print(f"Status: {status}")
+
+
+def solve_scenario_4_s():
+    """Scenario 4: Simplex method (minimization)"""
+    print("\n" + "="*60)
+    print("SCENARIO 4 (Simplex)")
+    print("="*60)
+    
+    c = [-1000, -1500]
+    A = [[-2000, -1000], [-30, -60]]
+    b = [-14000, -480]
+    
+    solver = SimplexSolver(c, A, b, maximize=True)
+    x_opt, z_opt_negated, status = solver.solve()
+    
+    if status == "Optimal":
+        z_min = -z_opt_negated
+        print(f"Optimal: x1={x_opt[0]:.2f}, x2={x_opt[1]:.2f}, Z={z_min:.2f}")
+    else:
+        print(f"Status: {status}")
+
+
+def solve_scenario_5_s():
+    """Scenario 5: Simplex method (minimization)"""
+    print("\n" + "="*60)
+    print("SCENARIO 5 (Simplex)")
+    print("="*60)
+
+    c = [-6, -1]
+    A = [[1, 1], [-1, 0], [2, -1]]
+    b = [12000, -1200, 0]
+
+    solver = SimplexSolver(c, A, b, maximize=True)
+    x_opt, z_opt_negated, status = solver.solve()
+
+    if status == "Optimal":
+        z_min = -z_opt_negated
+        print(f"Optimal: x1={x_opt[0]:.2f}, x2={x_opt[1]:.2f}, Z={z_min:.2f}")
+    else:
+        print(f"Status: {status}")
+
+def solve_scenario_6_s():
+    """Scenario 6: Simplex method (INFEASIBLE)"""
+    print("\n" + "="*60)
+    print("SCENARIO 6 (Simplex)")
+    print("="*60)
+    
+    c = [-1, -1]
+    A = [[1, 1], [-1, 0], [2, -1]]
+    b = [5000, -4000, 0]
+    
+    solver = SimplexSolver(c, A, b, maximize=True)
+    x_opt, z_opt_negated, status = solver.solve()
+    
+    if status == "Optimal":
+        z_min = -z_opt_negated
+        print(f"Optimal: x1={x_opt[0]:.2f}, x2={x_opt[1]:.2f}, Z={z_min:.2f}")
+    elif status == "Infeasible":
+        print("Status: INFEASIBLE")
+        print("Proof: x1>=4000 and x2>=2*x1 => x1+x2>=12000, but x1+x2<=5000")
+    else:
+        print(f"Status: {status}")
+        
 def solve_task_b():
-    """Task B: Cloud provider (3 variables) - Simplex Method"""
-    print("\n" + "="*80)
-    print("TASK B: Cloud Provider Resource Allocation (Simplex Method)")
-    print("="*80)
+    """Task B: Cloud provider (3 variables)"""
+    print("\n" + "="*60)
+    print("TASK B: Cloud Provider (Simplex)")
+    print("="*60)
     
-    # max 6S + 8M + 10L
-    # s.t. 2S + 3M + 5L <= 150
-    #      4S + 2M + 5L <= 180
-    #      3S + 2M + 4L <= 160
-    #      M >= 10
-    #      S, M, L >= 0
-    
-    # Convert M >= 10 to -M <= -10
     c = [6, 8, 10]
-    A = [
-        [2, 3, 5],
-        [4, 2, 5],
-        [3, 2, 4],
-        [0, -1, 0]
-    ]
+    A = [[2, 3, 5], [4, 2, 5], [3, 2, 4], [0, -1, 0]]
     b = [150, 180, 160, -10]
     
     solver = SimplexSolver(c, A, b, maximize=True)
-    x_opt, z_opt, status = solver.solve(verbose=True)
+    x_opt, z_opt, status = solver.solve()
     
     if status == "Optimal":
-        print(f"\nOptimal allocation:")
-        print(f"  S (Small instances): {x_opt[0]:.2f}")
-        print(f"  M (Medium instances): {x_opt[1]:.2f}")
-        print(f"  L (Large instances): {x_opt[2]:.2f}")
-        print(f"Maximum profit Z*: {z_opt:.2f}")
+        print(f"Optimal: S={x_opt[0]:.2f}, M={x_opt[1]:.2f}, L={x_opt[2]:.2f}, Z={z_opt:.2f}")
+    else:
+        print(f"Status: {status}")
 
-
-# ============================================================================
-# MAIN EXECUTION
-# ============================================================================
 
 if __name__ == "__main__":
-    print("\n" + "="*80)
-    print("LINEAR PROGRAMMING ASSIGNMENT - COMPLETE SOLUTION")
-    print("="*80)
+    print("\n" + "="*60)
+    print("LINEAR PROGRAMMING ASSIGNMENT")
+    print("="*60)
     
-    # Task A: Graphical Method
-    print("\n\n" + "="*80)
-    print("TASK A: GRAPHICAL METHOD (2 Variables)")
-    print("="*80)
+    print("\n" + "="*60)
+    print("GRAPHICAL METHOD")
+    print("="*60)
     
-    solve_scenario_1()
-    solve_scenario_2()
-    solve_scenario_3()
-    solve_scenario_4()
-    solve_scenario_5()
+    # solve_scenario_1()
+    # solve_scenario_2()
+    # solve_scenario_3()
+    # solve_scenario_4()
+    # solve_scenario_5()
     solve_scenario_6()
     
-    # Task B: Simplex Method
-    print("\n\n" + "="*80)
-    print("TASK B: SIMPLEX METHOD (3 Variables)")
-    print("="*80)
+    print("\n" + "="*60)
+    print("SIMPLEX METHOD")
+    print("="*60)
     
-    solve_task_b()
+    # solve_scenario_1_s()
+    # solve_scenario_2_s()
+    # solve_scenario_3_s()
+    # solve_scenario_4_s()
+    # solve_scenario_5_s()
+    solve_scenario_6_s()
+    # solve_task_b()
     
-    print("\n\n" + "="*80)
-    print("ALL TASKS COMPLETED!")
-    print("="*80)
+    print("\n" + "="*60)
+    print("COMPLETED")
+    print("="*60)

@@ -5,3 +5,9 @@ lectures/
 cpp_assg2/
 *.png
 *.pdf
+endterm_visual_comparison.py
+endterm_compare.py
+images_endterm/
+pycache/
+endterm_old/
+__pycache__/
